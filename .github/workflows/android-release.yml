@@ -2,11 +2,6 @@ name: Android release build
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - "**"
-    tags:
-      - "v*"
 
 permissions:
   contents: read
@@ -57,12 +52,49 @@ jobs:
       - name: Run Android unit tests
         run: ./gradlew --no-daemon :app:testDebugUnitTest
 
-      - name: Assemble unsigned release
-        run: ./gradlew --no-daemon :app:assembleRelease
+      - name: Prepare release signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "::error::Missing repository secret ANDROID_KEYSTORE_BASE64"
+            exit 1
+          fi
+          KEYSTORE_PATH="$RUNNER_TEMP/razy-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
 
-      - name: Upload unsigned APK
+      - name: Assemble signed release
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ANDROID_KEYSTORE_PASSWORD" ]] || { echo "::error::Missing repository secret ANDROID_KEYSTORE_PASSWORD"; exit 1; }
+          [[ -n "$ANDROID_KEY_ALIAS" ]] || { echo "::error::Missing repository secret ANDROID_KEY_ALIAS"; exit 1; }
+          [[ -n "$ANDROID_KEY_PASSWORD" ]] || { echo "::error::Missing repository secret ANDROID_KEY_PASSWORD"; exit 1; }
+          ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Verify release APK and generate SHA-256
+        run: |
+          set -euo pipefail
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" > "$RUNNER_TEMP/apk-badging.txt"
+          grep -Eq "package: name='com\\.razy\\.browser' versionCode='100' versionName='1\\.0\\.0'" "$RUNNER_TEMP/apk-badging.txt"
+          mkdir -p release-artifacts
+          cp "$APK" release-artifacts/razy-browser-v1.0.0.apk
+          (cd release-artifacts && sha256sum razy-browser-v1.0.0.apk > razy-browser-v1.0.0.apk.sha256)
+          (cd release-artifacts && sha256sum --check razy-browser-v1.0.0.apk.sha256)
+
+      - name: Upload signed APK and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: razy-browser-v1.0.0-unsigned
-          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          name: razy-browser-v1.0.0-signed
+          path: release-artifacts/*
           if-no-files-found: error
