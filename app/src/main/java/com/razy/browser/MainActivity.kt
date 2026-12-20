@@ -356,7 +356,7 @@ open class MainActivity : ComponentActivity() {
         }
     }
 
-    fun obtainWebView(model: BrowserModel): WebView {
+    internal fun obtainWebView(model: BrowserModel): WebView {
         browserWebView?.let { return it }
         return WebView(this).apply {
             browserWebView = this
@@ -520,7 +520,7 @@ open class MainActivity : ComponentActivity() {
     override fun onPause() {
         browserWebView?.onPause()
         if (browserWebView != null) {
-            WebView.pauseTimers()
+            browserWebView?.pauseTimers()
             webViewTimersPaused = true
         }
         super.onPause()
@@ -529,7 +529,7 @@ open class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (webViewTimersPaused) {
-            WebView.resumeTimers()
+            browserWebView?.resumeTimers()
             webViewTimersPaused = false
         }
         browserWebView?.onResume()
