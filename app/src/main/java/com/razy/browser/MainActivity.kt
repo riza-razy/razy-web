@@ -13,7 +13,6 @@ import android.webkit.DownloadListener
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -76,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -130,6 +130,7 @@ internal class BrowserModel(context: Context, val incognito: Boolean) {
     var progress by mutableIntStateOf(0)
     var loading by mutableStateOf(false)
     var findText by mutableStateOf("")
+    var navigationRequest by mutableIntStateOf(0)
     var showFind by mutableStateOf(false)
     var performanceMode by mutableStateOf("Extreme Lite")
 
@@ -337,6 +338,7 @@ open class MainActivity : ComponentActivity() {
     private var browserWebView: WebView? = null
     private var currentModel: BrowserModel? = null
     private var webViewTimersPaused = false
+    private var popupWindow: android.app.Dialog? = null
     protected open val incognito: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -356,40 +358,64 @@ open class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun overrideUrl(request: WebResourceRequest): Boolean {
+        if (!request.isForMainFrame) return false
+        val scheme = request.url.scheme?.lowercase()
+        if (scheme == "http" || scheme == "https") return false
+        if (scheme != "mailto" && scheme != "tel" && scheme != "sms") return true
+        return try {
+            startActivity(Intent(Intent.ACTION_VIEW, request.url))
+            true
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this@MainActivity, "No app can open this link", Toast.LENGTH_SHORT).show()
+            true
+        }
+    }
+
+    private val downloads = DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+        if (incognito) {
+            Toast.makeText(this@MainActivity, "Downloads are disabled in Incognito", Toast.LENGTH_SHORT).show()
+        } else {
+            try {
+                val downloadUri = Uri.parse(url)
+                if (downloadUri.scheme != "https" && downloadUri.scheme != "http") {
+                    Toast.makeText(this@MainActivity, "Only web downloads are allowed", Toast.LENGTH_SHORT).show()
+                    return@DownloadListener
+                }
+                val fileName = android.webkit.URLUtil
+                    .guessFileName(url, contentDisposition, mimeType)
+                    .substringAfterLast('/')
+                    .substringAfterLast('\\')
+                    .take(200)
+                    .ifBlank { "download" }
+                val request = DownloadManager.Request(downloadUri)
+                    .setMimeType(mimeType)
+                    .addRequestHeader("User-Agent", userAgent)
+                    .setTitle(fileName)
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalPublicDir(
+                        android.os.Environment.DIRECTORY_DOWNLOADS,
+                        fileName,
+                    )
+                getSystemService(DownloadManager::class.java).enqueue(request)
+                Toast.makeText(this@MainActivity, "Download started", Toast.LENGTH_SHORT).show()
+            } catch (error: IllegalArgumentException) {
+                Toast.makeText(this@MainActivity, "Could not start this download", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     internal fun obtainWebView(model: BrowserModel): WebView {
         browserWebView?.let { return it }
         return WebView(this).apply {
             browserWebView = this
             currentModel = model
             setBackgroundColor(android.graphics.Color.rgb(16, 23, 34))
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                allowFileAccess = false
-                allowContentAccess = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                loadsImagesAutomatically = model.imagesEnabled && !model.adaptiveImagesPaused
-                javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(false)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) safeBrowsingEnabled = true
-            }
-            if (incognito) {
-                importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            }
+            applyRazyDefaults(incognito)
+            settings.loadsImagesAutomatically = model.imagesEnabled && !model.adaptiveImagesPaused
             webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                    if (!request.isForMainFrame) return false
-                    val scheme = request.url.scheme?.lowercase()
-                    if (scheme == "http" || scheme == "https") return false
-                    if (scheme != "mailto" && scheme != "tel" && scheme != "sms") return true
-                    return try {
-                        startActivity(Intent(Intent.ACTION_VIEW, request.url))
-                        true
-                    } catch (_: ActivityNotFoundException) {
-                        Toast.makeText(this@MainActivity, "No app can open this link", Toast.LENGTH_SHORT).show()
-                        true
-                    }
-                }
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                    overrideUrl(request)
 
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
                     model.loading = true
@@ -435,6 +461,20 @@ open class MainActivity : ComponentActivity() {
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message,
+                ): Boolean {
+                    if (!isUserGesture) return false
+                    popupWindow?.dismiss()
+                    popupWindow = openPopupWindow(
+                        this@MainActivity, resultMsg, incognito, downloads, ::overrideUrl,
+                    ) { closed -> if (popupWindow === closed) popupWindow = null }
+                    return popupWindow != null
+                }
+
                 override fun onReceivedIcon(view: WebView, icon: android.graphics.Bitmap) {
                     model.activeFavicon = if (icon.width > 48 || icon.height > 48) {
                         android.graphics.Bitmap.createScaledBitmap(icon, 48, 48, true)
@@ -448,38 +488,7 @@ open class MainActivity : ComponentActivity() {
                     model.loading = newProgress < 100
                 }
             }
-            setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                if (incognito) {
-                    Toast.makeText(this@MainActivity, "Downloads are disabled in Incognito", Toast.LENGTH_SHORT).show()
-                } else {
-                    try {
-                        val downloadUri = Uri.parse(url)
-                        if (downloadUri.scheme != "https" && downloadUri.scheme != "http") {
-                            Toast.makeText(this@MainActivity, "Only web downloads are allowed", Toast.LENGTH_SHORT).show()
-                            return@DownloadListener
-                        }
-                        val fileName = android.webkit.URLUtil
-                            .guessFileName(url, contentDisposition, mimeType)
-                            .substringAfterLast('/')
-                            .substringAfterLast('\\')
-                            .take(200)
-                            .ifBlank { "download" }
-                        val request = DownloadManager.Request(downloadUri)
-                            .setMimeType(mimeType)
-                            .addRequestHeader("User-Agent", userAgent)
-                            .setTitle(fileName)
-                            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                            .setDestinationInExternalPublicDir(
-                                android.os.Environment.DIRECTORY_DOWNLOADS,
-                                fileName,
-                            )
-                        getSystemService(DownloadManager::class.java).enqueue(request)
-                        Toast.makeText(this@MainActivity, "Download started", Toast.LENGTH_SHORT).show()
-                    } catch (error: IllegalArgumentException) {
-                        Toast.makeText(this@MainActivity, "Could not start this download", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            })
+            setDownloadListener(downloads)
         }
     }
 
@@ -496,6 +505,8 @@ open class MainActivity : ComponentActivity() {
     }
 
     fun suspendWebView() {
+        popupWindow?.dismiss()
+        popupWindow = null
         browserWebView?.let { view ->
             view.stopLoading()
             (view.parent as? ViewGroup)?.removeView(view)
@@ -617,7 +628,7 @@ private fun BrowserApp(activity: MainActivity, model: BrowserModel, incognito: B
         }
     }
 
-    LaunchedEffect(model.activeTab?.id, page) {
+    LaunchedEffect(model.activeTab?.id, page, model.navigationRequest) {
         if (page == Page.BROWSER && webView != null) {
             val url = model.activeTab?.url ?: START_PAGE
             if (webView.url != url) webView.loadUrl(url)
@@ -1001,8 +1012,10 @@ private fun BrowserPage(
         }
         key(webView) {
             AndroidView(
-                factory = { webView },
-                modifier = Modifier.fillMaxSize(),
+                // The same WebView is reused, so detach it from its previous holder first.
+                factory = { webView.apply { (parent as? ViewGroup)?.removeView(this) } },
+                // Keep the native view from drawing over the toolbar and its menu button.
+                modifier = Modifier.weight(1f).fillMaxWidth().clipToBounds(),
             )
         }
     }
@@ -1342,6 +1355,7 @@ private fun NavButton(symbol: String, label: String, selected: Boolean, onClick:
 private fun navigate(model: BrowserModel, url: String) {
     model.updateActive(url = url, title = url)
     model.errorMessage = ""
+    model.navigationRequest++
 }
 
 private fun sharePage(context: Context, url: String) {
