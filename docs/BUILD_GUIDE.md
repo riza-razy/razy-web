@@ -45,7 +45,7 @@ Configure these **repository Actions secrets** before manually dispatching the w
 
 The workflow writes the decoded keystore to the runner's temporary directory with mode `0600`, passes credentials to the Gradle process only as environment variables, verifies the APK with `apksigner`, checks package/version metadata, and uploads the APK with its SHA-256 checksum. The keystore is not saved to the workspace or artifact.
 
-Use the same signing key for future updates to this application ID. Back up the key and passwords securely; losing the signing key may prevent upgrading existing installations. The current workflow creates an unsigned artifact only when no signing credentials are supplied for developer use; the release workflow itself fails early when required signing secrets are absent.
+Use the same signing key for future updates to this application ID. Back up the key and passwords securely; losing the signing key may prevent upgrading existing installations. The workflow fails before release assembly if any required signing secret is missing. It runs only when manually dispatched and produces no unsigned fallback artifact.
 
 ## Rust JNI build
 
